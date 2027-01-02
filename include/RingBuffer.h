@@ -53,14 +53,14 @@ public:
     void Append(T value)
     {
         /*
-         * If the next position is where the read cursor
-         * is then we have a full buffer.
+         * Snapshot write_position once and compute the wrapped next index
+         * without division. If it matches read_position the buffer is full.
          */
-        bool buffer_full;
+        const unsigned int wp = write_position;
+        const unsigned int next_write =
+                Wrap<(LENGTH & (LENGTH - 1U)) == 0U>::Next(wp);
 
-        buffer_full = ((write_position + 1U) % LENGTH) == read_position;
-
-        if (buffer_full)
+        if (next_write == read_position)
         {
             /*
              * Tried to append a value while the buffer is full.
@@ -73,9 +73,9 @@ public:
              * Buffer isn't full yet, write to the curr write position
              * and increment it by 1.
              */
-            overrun_flag         = false;
-            data[write_position] = value;
-            write_position       = (write_position + 1U) % LENGTH;
+            overrun_flag   = false;
+            data[wp]       = value;
+            write_position = next_write;
         }
     }
 
@@ -88,78 +88,21 @@ public:
      */
     Block<T> Read(unsigned int num_reads_requested)
     {
-        bool bridges_zero;
-        Block<T> block;
-
         /*
-          * Make sure the number of reads does not bridge the 0 index.
-          * This is because we can only provide 1 contiguous block at
-          * a time.
-          */
-        bridges_zero = (read_position > write_position);
+         * Snapshot both cursors once so the contiguous span (which cannot
+         * bridge the 0 index) is computed consistently without redundant
+         * volatile loads.
+         */
+        const unsigned int rp         = read_position;
+        const unsigned int wp         = write_position;
+        const unsigned int contiguous = (rp > wp) ? (LENGTH - rp) : (wp - rp);
+        const unsigned int count      = (num_reads_requested < contiguous)
+                                                ? num_reads_requested
+                                                : contiguous;
 
-        if (bridges_zero)
-        {
-            unsigned int reads_to_end;
-            bool req_surpasses_buffer_end;
-
-            reads_to_end             = LENGTH - read_position;
-            req_surpasses_buffer_end = num_reads_requested > reads_to_end;
-
-            if (req_surpasses_buffer_end)
-            {
-                /*
-                 * If the block requested exceeds the buffer end. Then
-                 * return a block that reaches the end and no more.
-                 */
-                block.SetStart(&(data[read_position]));
-                block.SetLength(reads_to_end);
-            }
-            else
-            {
-                /*
-                 * If the block requested does not exceed 0
-                 * then return a block that reaches the number of reads required.
-                 */
-                block.SetStart(&(data[read_position]));
-                block.SetLength(num_reads_requested);
-            }
-        }
-        else
-        {
-            /*
-             * If the block doesn't bridge the zero then
-             * return the maximum number of reads to the write
-             * cursor.
-             */
-            unsigned int max_num_reads;
-            unsigned int num_reads_to_write_position;
-
-            num_reads_to_write_position = (write_position - read_position);
-
-            if (num_reads_requested > num_reads_to_write_position)
-            {
-                /*
-                 * If the block length requested exceeds the
-                 * number of items available, then restrict
-                 * the block length to the distance to the write position.
-                 */
-                max_num_reads = num_reads_to_write_position;
-            }
-            else
-            {
-                /*
-                 * If the block length requested does not exceed the
-                 * number of items available then the entire
-                 * block is valid.
-                 */
-                max_num_reads = num_reads_requested;
-            }
-
-            block.SetStart(&(data[read_position]));
-            block.SetLength(max_num_reads);
-        }
-
+        Block<T> block;
+        block.SetStart(&(data[rp]));
+        block.SetLength(count);
         return block;
     }
 
@@ -169,22 +112,20 @@ public:
      */
     void Skip(unsigned int num_reads)
     {
-        read_position = (read_position + num_reads) % LENGTH;
+        const unsigned int rp = read_position;
+        read_position =
+                Wrap<(LENGTH & (LENGTH - 1U)) == 0U>::Advance(rp, num_reads);
     }
 
     bool Overrun()
-    {
-        return overrun_flag;
-    }
+    { return overrun_flag; }
 
     /**
      * @brief    The total size of the ring buffer including the full position.
      *
      */
     unsigned int Length()
-    {
-        return LENGTH;
-    }
+    { return LENGTH; }
 
     /**
      * @brief    Returns the number of reads available.
@@ -192,39 +133,56 @@ public:
      */
     unsigned int Available()
     {
-        bool bridges_zero;
-        unsigned available_reads;
-
-        bridges_zero = read_position > write_position;
-        available_reads = 0;
-
-        if (bridges_zero)
-        {
-            /* Add the number of reads to zero, and number of reads from 0 to the write cursor */
-            unsigned int num_reads_to_zero;
-            unsigned int num_reads_to_write_position;
-            
-            num_reads_to_zero = LENGTH - read_position;
-            num_reads_to_write_position = write_position;
-
-            available_reads = num_reads_to_zero + num_reads_to_write_position;
-        }
-        else
-        {
-            /* The number of available reads is between the write position and the read position. */
-            available_reads = write_position - read_position;
-        }
-
-        return available_reads;
+        const unsigned int rp = read_position;
+        const unsigned int wp = write_position;
+        return (rp > wp) ? ((LENGTH - rp) + wp) : (wp - rp);
     }
 
 private:
+    /*
+     * Compile-time index wrap helpers for 0 <= pos < LENGTH.
+     * Power-of-two lengths use bitmasking; non-power-of-two lengths avoid
+     * division on the common path while falling back to modulo for
+     * delta >= LENGTH.
+     */
+    template<bool IsPowerOfTwo, int Dummy = 0>
+    struct Wrap;
+
+    template<int Dummy>
+    struct Wrap<true, Dummy>
+    {
+        static unsigned int Next(unsigned int pos)
+        { return (pos + 1U) & (LENGTH - 1U); }
+
+        static unsigned int Advance(unsigned int pos, unsigned int delta)
+        { return (pos + delta) & (LENGTH - 1U); }
+    };
+
+    template<int Dummy>
+    struct Wrap<false, Dummy>
+    {
+        static unsigned int Next(unsigned int pos)
+        {
+            const unsigned int next = pos + 1U;
+            return (next == LENGTH) ? 0U : next;
+        }
+
+        static unsigned int Advance(unsigned int pos, unsigned int delta)
+        {
+            if (delta < LENGTH)
+            {
+                const unsigned int rem = LENGTH - pos;
+                return (delta >= rem) ? (delta - rem) : (pos + delta);
+            }
+            return (pos + delta) % LENGTH;
+        }
+    };
+
     volatile unsigned int read_position;
     volatile unsigned int write_position;
+    bool overrun_flag;
 
     T data[LENGTH];
-
-    bool overrun_flag;
 };
 
 #endif
